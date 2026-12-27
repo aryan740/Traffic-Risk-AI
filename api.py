@@ -1,4 +1,7 @@
-from typing import List, Optional
+import json
+from pathlib import Path
+from typing import Dict, List, Optional
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -8,7 +11,7 @@ import pandas as pd
 app = FastAPI(
     title="Traffic Risk Intelligence API",
     description="Predicts traffic accident severity risk from weather, time, and roadway infrastructure data.",
-    version="2.0.0",
+    version="3.0.0",
 )
 
 app.add_middleware(
@@ -23,6 +26,37 @@ model_columns = list(joblib.load("model_columns.pkl"))
 
 WEATHER_COLUMNS = [col for col in model_columns if col.startswith("Weather_Condition_")]
 AVAILABLE_WEATHER = sorted({col.replace("Weather_Condition_", "", 1) for col in WEATHER_COLUMNS})
+
+
+def _extract_feature_importances() -> List[Dict[str, object]]:
+    estimator = model
+    # Handle CalibratedClassifierCV wrappers gracefully
+    if not hasattr(estimator, "feature_importances_") and hasattr(estimator, "calibrated_classifiers_"):
+        inner = estimator.calibrated_classifiers_[0]
+        estimator = getattr(inner, "estimator", getattr(inner, "base_estimator", estimator))
+
+    if hasattr(estimator, "feature_importances_"):
+        raw = estimator.feature_importances_
+        pairs = sorted(zip(model_columns, raw), key=lambda x: float(x[1]), reverse=True)
+        return [
+            {"feature": str(name), "importance": round(float(val), 5)}
+            for name, val in pairs[:20]
+        ]
+    return []
+
+
+def _load_model_card() -> Optional[dict]:
+    path = Path("model_card.json")
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
+
+GLOBAL_IMPORTANCES = _extract_feature_importances()
+MODEL_CARD = _load_model_card()
 
 
 class TrafficData(BaseModel):
@@ -120,6 +154,7 @@ def health_check():
         "status": "ok",
         "version": app.version,
         "features": len(model_columns),
+        "model_type": type(model).__name__,
     }
 
 
@@ -127,8 +162,11 @@ def health_check():
 def get_metadata():
     return {
         "version": app.version,
+        "model_type": type(model).__name__,
         "total_features": len(model_columns),
         "weather_conditions": AVAILABLE_WEATHER,
+        "feature_importances": GLOBAL_IMPORTANCES,
+        "model_card": MODEL_CARD,
     }
 
 
@@ -140,6 +178,50 @@ def predict_severity(data: TrafficData):
     return {
         "severity_class": prediction,
         "risk_score": round(probability, 2),
+    }
+
+
+@app.post("/explain")
+def explain_prediction(data: TrafficData):
+    """Lightweight perturbation-based local explanation relative to neutral daytime baseline."""
+    df = _encode_row(data)
+    base_prob = float(model.predict_proba(df)[0][1] * 100.0)
+
+    neutral = {
+        "Hour": 14,
+        "Weekday": 2,
+        "Month": 6,
+        "Temperature": 72.0,
+        "Visibility": 10.0,
+        "Wind_Speed": 5.0,
+        "Humidity": 50.0,
+        "Junction": 0,
+        "Traffic_Signal": 0,
+        "Crossing": 0,
+        "Stop": 0,
+        "Weather": "Clear",
+    }
+
+    contributions = []
+    for field, baseline_val in neutral.items():
+        if getattr(data, field) == baseline_val:
+            continue
+        perturbed = data.model_copy(update={field: baseline_val})
+        if field == "Hour" and data.Sunrise_Sunset_Night is None:
+            perturbed = perturbed.model_copy(update={"Sunrise_Sunset_Night": 0})
+        p_prob = float(model.predict_proba(_encode_row(perturbed))[0][1] * 100.0)
+        delta = round(base_prob - p_prob, 2)
+        if abs(delta) >= 0.05:
+            contributions.append({
+                "feature": field,
+                "value": getattr(data, field),
+                "impact_pts": delta,
+            })
+
+    contributions.sort(key=lambda c: abs(float(c["impact_pts"])), reverse=True)
+    return {
+        "risk_score": round(base_prob, 2),
+        "contributions": contributions[:8],
     }
 
 

@@ -1,0 +1,20 @@
+{
+  "name": "Traffic Risk Intelligence",
+  "short_name": "TrafficRisk AI",
+  "description": "Predict traffic accident severity risk from live weather, time-of-day, route waypoints, and roadway infrastructure telemetry.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["utilities", "navigation", "productivity"]
+}
